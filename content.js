@@ -2,17 +2,17 @@
   "use strict";
 
   const routeStates = new WeakMap();
+  let cancelShareLookup = () => {};
 
   function readFeatureList() {
     const el = document.getElementById("__NEXT_DATA__");
-    if (!el?.textContent) return null;
+    if (!el?.textContent) return [];
     try {
       const data = JSON.parse(el.textContent);
-      return (
-        data?.props?.pageProps?.naviSearchParam?.featureInfoList ?? null
-      );
+      const features = data?.props?.pageProps?.naviSearchParam?.featureInfoList;
+      return Array.isArray(features) ? features : [];
     } catch {
-      return null;
+      return [];
     }
   }
 
@@ -127,11 +127,10 @@
     return label.includes("ルート共有");
   }
 
-  function findShareScopeRoot() {
-    const dialogs = document.querySelectorAll(
+  function visibleShareDialogs() {
+    return Array.from(document.querySelectorAll(
       "[role='dialog'], [aria-modal='true'], dialog[open]"
-    );
-    return Array.from(dialogs).find(isVisibleElement);
+    )).filter(isVisibleElement);
   }
 
   function patchShareTextFields(root, shortUrl) {
@@ -166,7 +165,8 @@
 
       if (
         !(el instanceof HTMLTextAreaElement) &&
-        !(el instanceof HTMLInputElement)
+        !(el instanceof HTMLInputElement) &&
+        el.childElementCount === 0
       ) {
         const text = el.textContent || "";
         const patchedText = appendShortUrlIfMissing(text, shortUrl);
@@ -175,86 +175,76 @@
     }
   }
 
-  function refreshRouteOutputs(routeEl, shortUrl) {
-    const state = routeStates.get(routeEl);
-    if (!state) return;
-
-    const { event, feature, aGoogle, shortOut, shortHint } = state;
-    const shortLink = [
-      shortUrl,
-      findShortUrlInText(event.description),
-      findShortUrlFromRouteEl(routeEl),
-      findShortUrlDeep(feature),
-    ].find(Boolean);
-    const shareUrl = shortLink ||
-      firstMatch(event.description, /https:\/\/transit\.yahoo\.co\.jp\/[^\s]+/i) ||
-      location.href;
-
+  function refreshRouteOutputs(state) {
+    const { event, summary, shortLink, fallbackUrl, aGoogle, shortOut, shortHint } = state;
     state.calendarEvent = {
       ...event,
-      description: formatSmartphoneDescription(event.title, event.description, shareUrl, routeEl),
+      description: formatSmartphoneDescription(
+        event.title, event.description, shortLink || fallbackUrl, summary
+      ),
     };
     aGoogle.href = ytcalCalendar.googleCalendarUrl(state.calendarEvent);
     shortOut.hidden = !shortLink;
     shortHint.hidden = Boolean(shortLink);
     if (shortLink) {
       shortOut.href = shortLink;
-      shortOut.textContent = shortLink;
+    } else {
+      shortOut.removeAttribute("href");
     }
+    if (shortOut.textContent !== shortLink) shortOut.textContent = shortLink;
   }
 
-  function waitForRouteShortUrl(routeEl, onFound) {
-    let settled = false;
-    let observer = null;
+  function watchRouteShare(routeEl, shareButton, state) {
+    const dialogsBeforeClick = new Set(visibleShareDialogs());
+    const controlledId = shareButton.getAttribute("aria-controls");
+    const controlledBeforeClick = controlledId && document.getElementById(controlledId);
+    const previousLink = findShortUrlFromRouteEl(controlledBeforeClick);
+    const timers = [0, 150, 300, 600, 1000, 1500, 2500, 4000, 5000].map(
+      (delay) => window.setTimeout(check, delay)
+    );
+    const cancel = () => timers.forEach(clearTimeout);
 
-    const tryFind = () => {
-      if (settled) return true;
-      const scope = findShareScopeRoot();
-      const hit = findShortUrlFromRouteEl(scope) || findShortUrlFromRouteEl(routeEl);
-      if (!hit) return false;
-      settled = true;
-      observer?.disconnect();
-      onFound(hit, scope);
-      return true;
-    };
+    function check() {
+      if (!routeEl.isConnected || routeStates.get(routeEl)?.routeKey !== state.routeKey) {
+        cancel();
+        return;
+      }
 
-    observer = new MutationObserver(() => {
-      tryFind();
-    });
-    observer.observe(routeEl, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["value", "data-clipboard-text", "data-short-url"],
-    });
+      const controlled = controlledId && document.getElementById(controlledId);
+      const dialogs = visibleShareDialogs().filter(dialog => !dialogsBeforeClick.has(dialog));
+      const newDialog = dialogs.length === 1 ? dialogs[0] : null;
+      const scope = isVisibleElement(controlled) ? controlled : newDialog;
+      const dialogLink = findShortUrlFromRouteEl(scope);
+      const freshDialogLink = scope === controlledBeforeClick && dialogLink === previousLink
+        ? ""
+        : dialogLink;
+      const routeLink = findShortUrlFromRouteEl(routeEl);
+      const shortLink = freshDialogLink || routeLink;
+      if (!shortLink) return;
 
-    for (const ms of [0, 150, 300, 600, 1000, 1500, 2500, 4000]) {
-      window.setTimeout(() => tryFind(), ms);
+      cancel();
+      const current = routeStates.get(routeEl);
+      current.sharedLink = shortLink;
+      current.shortLink = shortLink;
+      refreshRouteOutputs(current);
+      if (freshDialogLink) patchShareTextFields(scope, shortLink);
     }
-    window.setTimeout(() => {
-      observer?.disconnect();
-      tryFind();
-    }, 5000);
+
+    return cancel;
   }
 
   function setupShareButtonHook() {
-    document.addEventListener(
-      "click",
-      (ev) => {
-        const target = ev.target;
-        if (!(target instanceof Element)) return;
-        const shareButton = target.closest("button, a, [role='button']");
-        if (!shareButton || !isRouteShareControl(shareButton)) return;
+    document.addEventListener("click", (event) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const shareButton = target.closest("button, a, [role='button']");
+      if (!isRouteShareControl(shareButton)) return;
 
-        const routeEl = shareButton.closest('#srline > div[id^="route"]');
-        if (!routeStates.has(routeEl)) return;
-        waitForRouteShortUrl(routeEl, (shortUrl, scope) => {
-          refreshRouteOutputs(routeEl, shortUrl);
-          patchShareTextFields(scope || routeEl, shortUrl);
-        });
-      },
-      true
-    );
+      cancelShareLookup();
+      const routeEl = shareButton.closest('#srline > div[id^="route"]');
+      const state = routeStates.get(routeEl);
+      if (state) cancelShareLookup = watchRouteShare(routeEl, shareButton, state);
+    }, true);
   }
 
   function smartShareFooter(shareUrl) {
@@ -357,9 +347,8 @@
     return out;
   }
 
-  function formatSmartphoneDescription(title, desc, shareUrl, routeEl) {
+  function formatSmartphoneDescription(title, desc, shareUrl, summary) {
     const raw = String(desc || "").replace(/\r/g, "");
-    const summary = parseSummaryFromRouteEl(routeEl);
     const normalizedMetrics = [
       summary.duration
         ? `所要時間　${summary.duration}`
@@ -425,14 +414,42 @@
     );
   }
 
-  function mountRouteBlock(routeEl, feature) {
+  function updateRoute(routeEl, feature) {
     const option = routeEl.querySelector(".routeSummary .option");
-    if (!option || option.contains(routeStates.get(routeEl)?.aGoogle)) return;
+    const previous = routeStates.get(routeEl);
     const event =
       ytcalCalendar.parseCalendarData(feature?.summaryInfo?.calendarData) ??
       ytcalCalendar.parseCalendarUrl(feature?.summaryInfo?.calendarUrl);
-    if (!event) return;
 
+    if (!option || !event) {
+      previous?.wrap.remove();
+      routeStates.delete(routeEl);
+      return;
+    }
+
+    const summary = parseSummaryFromRouteEl(routeEl);
+    const fallbackUrl = firstMatch(
+      event.description, /https:\/\/transit\.yahoo\.co\.jp\/[^\s]+/i
+    ) || location.href;
+    const routeKey = JSON.stringify([event, fallbackUrl, location.href]);
+    const sameRoute = previous?.routeKey === routeKey;
+    const sharedLink = sameRoute ? previous.sharedLink : "";
+    const shortLink = sharedLink ||
+      findShortUrlInText(event.description) ||
+      findShortUrlFromRouteEl(routeEl) ||
+      findShortUrlDeep(feature);
+    const outputKey = JSON.stringify([routeKey, summary, shortLink]);
+    const mounted = previous && option.contains(previous.wrap);
+    if (mounted && previous.outputKey === outputKey) return;
+
+    if (!mounted) previous?.wrap.remove();
+    const controls = mounted ? previous : mountRouteBlock(routeEl, option);
+    const state = { ...controls, event, summary, fallbackUrl, routeKey, outputKey, sharedLink, shortLink };
+    routeStates.set(routeEl, state);
+    refreshRouteOutputs(state);
+  }
+
+  function mountRouteBlock(routeEl, option) {
     const wrap = document.createElement("div");
     wrap.className = "ytcal-ext-wrap";
 
@@ -451,7 +468,8 @@
     btnIcs.className = "ytcal-ext-btn ytcal-ext-btn--secondary";
     btnIcs.textContent = "ICSを保存";
     btnIcs.addEventListener("click", () => {
-      const { calendarEvent } = routeStates.get(routeEl);
+      const calendarEvent = routeStates.get(routeEl)?.calendarEvent;
+      if (!calendarEvent) return;
       downloadIcs(`${safeFilename(calendarEvent.title)}.ics`, ytcalCalendar.buildIcs(calendarEvent));
     });
 
@@ -465,19 +483,17 @@
     shortOut.rel = "noopener noreferrer";
     wrap.append(label, aGoogle, btnIcs, shortHint, shortOut);
     option.appendChild(wrap);
-    routeStates.set(routeEl, { event, feature, aGoogle, shortOut, shortHint });
-    refreshRouteOutputs(routeEl);
+    return { wrap, aGoogle, shortOut, shortHint };
   }
 
   function run() {
     const features = readFeatureList();
-    if (!features?.length) return;
 
     const container = document.getElementById("srline");
     if (!container) return;
 
     const routes = container.querySelectorAll(':scope > div[id^="route"]');
-    routes.forEach((routeEl, i) => mountRouteBlock(routeEl, features[i]));
+    routes.forEach((routeEl, i) => updateRoute(routeEl, features[i]));
   }
 
   let t = 0;
@@ -494,7 +510,6 @@
 
   setupShareButtonHook();
 
-  const root = document.getElementById("contents-body") || document.body;
-  const obs = new MutationObserver(scheduleRun);
-  obs.observe(root, { childList: true, subtree: true });
+  const observer = new MutationObserver(scheduleRun);
+  observer.observe(document.body, { childList: true, characterData: true, subtree: true });
 })();
