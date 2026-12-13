@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Yahoo!路線情報 → カレンダー",
+  "version": "1.0.0",
+  "description": "乗換検索結果をGoogleカレンダーまたはICSで登録できます。",
+  "content_scripts": [
+    {
+      "matches": ["https://transit.yahoo.co.jp/search/*"],
+      "js": ["calendar.js", "content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle"
+    }
+  ]
+}
